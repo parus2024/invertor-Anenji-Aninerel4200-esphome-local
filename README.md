@@ -1,5 +1,5 @@
 # Anenji / Aninerel 4200: локальная интеграция инвертора в Home Assistant через ESPHome + Modbus
-
+![внешний вид](energy-card.jpg)
 ## 🌟 Описание проекта
 
 **invertor-Anenji-Aninerel4200-esphome-local** — проект локальной интеграции инвертора Anenji / Aninerel 4200 Вт в Home Assistant **напрямую через Modbus RTU**, без облачных сервисов и штатного Wi-Fi-модуля производителя.
