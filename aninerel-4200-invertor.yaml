@@ -4,7 +4,7 @@ substitutions:
   tx_pin: GPIO21
   rx_pin: GPIO20
   device_ip: 192.168.0.116
-  version: "05.10.2026"
+  version: "18.12.2026"
   reboot_timeout: 0s  
   flash_write_interval: 10min # Сохраняем globals во flash раз в 5 минут. # Значения между сохранениями живут в RAM. 
 <<: !include attach/common/esphome.yaml
@@ -821,6 +821,142 @@ sensor:
     # state_class: measurement
     accuracy_decimals: 0
 
+  # === РАЗДЕЛЬНЫЕ ИЗМЕРЕНИЯ OP1 / OP2 (профиль ANJ-4200W dual-output) ===
+  # Подтверждено для Anenji ANJ-4200W-24V-W (0x7804, dual output).
+  # Если ваша прошивка не поддерживает — значения будут NaN/0.
+  # Output 1 current                                     0.1A     UInt  235 1 R
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 1 current"
+    address: 235
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+
+  # Output 2 current                                     0.1A     UInt  236 1 R
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 2 current"
+    address: 236
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+
+  # Output 1 active power                               1W       Int   237 1 R  (-1 = unavailable)
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 1 power"
+    address: 237
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - lambda: 'return (x == -1) ? NAN : x;'
+
+  # Output 1 apparent power                             1VA      UInt  238 1 R
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 1 apparent power"
+    address: 238
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "VA"
+    device_class: apparent_power
+    state_class: measurement
+    accuracy_decimals: 0
+
+  # Output 2 active power                               1W       Int   239 1 R  (-1 = unavailable)
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 2 power"
+    address: 239
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - lambda: 'return (x == -1) ? NAN : x;'
+
+  # Output 2 apparent power                             1VA      UInt  240 1 R
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 2 apparent power"
+    address: 240
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "VA"
+    device_class: apparent_power
+    state_class: measurement
+    accuracy_decimals: 0
+
+  # Output 1 load percent                               1%       UInt  242 1 R
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 1 load percent"
+    address: 242
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:gauge
+
+  # Output 2 load percent                               1%       UInt  243 1 R
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 2 load percent"
+    address: 243
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:gauge
+
+  # Output 2 voltage                                    0.1V     UInt  244 1 R
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 2 voltage"
+    address: 244
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+
+  # PV module temperature                               1°C      Int   228 1 R  (-1 = unavailable)
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "PV module temperature"
+    address: 228
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - lambda: 'return (x == -1) ? NAN : x;'
+
 select:
   # Output Mode                                                   Uint  300 1 R/W 0: Single, 1: Parallel, 2: 3 Phase-P1, 3: 3 Phase-P2, 4: 3 Phase-P3
   - platform: modbus_controller
@@ -1012,6 +1148,15 @@ switch:
     bitmask: 1
     icon: mdi:toggle-switch
 
+  #  Регистр 354 — OP2 permission (Enable/Disable).
+  - platform: modbus_controller
+    modbus_controller_id: smg_settings
+    name: "OP2 output enabled"
+    use_write_multiple: true
+    address: 354
+    register_type: holding
+    bitmask: 1
+    icon: mdi:toggle-switch
 text_sensor:
   # Fault code                                                    ULong 100 2 R
   - platform: modbus_controller
@@ -1475,7 +1620,15 @@ number:
     unit_of_measurement: "%"
     entity_category: config
     icon: mdi:battery-low
+
   # Макс. отдача в сеть                             1W     Uint  344 1 R/W Range: 0~6200
+  # ВНИМАНИЕ: Регистр 344 — СПОРНЫЙ (назначение не подтверждено)
+  # В разных профилях и прошивках трактуется по-разному:
+  #   - "Max grid export power" (0–6200 Вт) — как в текущем конфиге и некоторых проектах
+  #   - "battery_low_cutoff_soc" (% SOC) — как в профиле ANJ-4200W (ha-eybond-local)
+  # Кнопками на корпусе НЕ настраивается (нет в меню LCD, программы 01–50).
+  # Проверка: изменить значение в приложении/HA и прочитать регистр 344.
+  # До подтверждения рекомендуется только чтение, без записи.
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Max grid export power"
@@ -1489,6 +1642,69 @@ number:
     unit_of_measurement: "W"
     entity_category: config
     icon: mdi:transmission-tower-export
+  # === НАСТРОЙКИ OP1 / OP2 (профиль ANJ-4200W dual-output) ===
+  # OP1 off-grid battery low voltage                    0.1V     UInt  352 1 R/W
+  - platform: modbus_controller
+    modbus_controller_id: smg_settings
+    name: "OP1 off-grid battery low voltage"
+    use_write_multiple: true
+    address: 352
+    register_type: holding
+    value_type: U_WORD
+    min_value: 0.0
+    max_value: 100.0
+    step: 0.1
+    unit_of_measurement: "V"
+    entity_category: config
+    icon: mdi:battery-low
+    lambda: "return x * 0.1f;"
+    write_lambda: |-
+      return x * 10.0f;
+
+  # OP2 overload warning percent                        1%       UInt  353 1 R/W
+  - platform: modbus_controller
+    modbus_controller_id: smg_settings
+    name: "OP2 overload warning percent"
+    use_write_multiple: true
+    address: 353
+    register_type: holding
+    value_type: U_WORD
+    min_value: 10.0
+    max_value: 100.0
+    step: 1
+    unit_of_measurement: "%"
+    entity_category: config
+    icon: mdi:alert
+
+  # Float charge wait time                              1min     UInt  330 1 R/W
+  - platform: modbus_controller
+    modbus_controller_id: smg_settings
+    name: "Float charge wait time"
+    use_write_multiple: true
+    address: 330
+    register_type: holding
+    value_type: U_WORD
+    min_value: 0.0
+    max_value: 900.0
+    step: 1
+    unit_of_measurement: "min"
+    entity_category: config
+    icon: mdi:timer
+
+  # Max discharge current protection                    1A       UInt  351 1 R/W  (0 = OFF)
+  - platform: modbus_controller
+    modbus_controller_id: smg_settings
+    name: "Max discharge current protection"
+    use_write_multiple: true
+    address: 351
+    register_type: holding
+    value_type: U_WORD
+    min_value: 0.0
+    max_value: 500.0
+    step: 1
+    unit_of_measurement: "A"
+    entity_category: config
+    icon: mdi:current-dc
 button:
   # Exit the fault mode                                           Uint  426   W   1: Exit the fault state
   - platform: template
