@@ -3,8 +3,8 @@ substitutions:
   friendly_name: "Aninerel4200"
   tx_pin: GPIO21
   rx_pin: GPIO20
-  device_ip: 192.168.0.116
-  version: "18.12.2026"
+  device_ip: 192.168.0.114
+  version: "20.12.2026"
   reboot_timeout: 0s  
   flash_write_interval: 10min # Сохраняем globals во flash раз в 5 минут. # Значения между сохранениями живут в RAM. 
 <<: !include attach/common/esphome.yaml
@@ -1076,7 +1076,18 @@ select:
       "Li3": 5
       "Li4": 6
       "Lib": 8
-
+  # Automatic mains output (338) — 0: Manual Boot Required, 1: Auto Output
+  - platform: modbus_controller
+    modbus_controller_id: smg_settings
+    name: "Automatic mains output"
+    use_write_multiple: true
+    address: 338
+    value_type: U_WORD
+    entity_category: config
+    icon: mdi:power-plug
+    optionsmap:
+      "Manual Boot Required": 0
+      "Auto Output": 1
 switch:
   # LCD automatically returns to the homepage                     Uint  306 1 R/W 0: Do not return automatically, 1: Automatically return after 1 minute
   - platform: modbus_controller
@@ -1157,6 +1168,15 @@ switch:
     register_type: holding
     bitmask: 1
     icon: mdi:toggle-switch
+  # Lithium auto activation (339) — 0: Disabled, 1: Enabled
+  - platform: modbus_controller
+    modbus_controller_id: smg_settings
+    name: "Lithium auto activation"
+    use_write_multiple: true
+    address: 339
+    register_type: holding
+    bitmask: 1
+    icon: mdi:battery-sync
 text_sensor:
   # Fault code                                                    ULong 100 2 R
   - platform: modbus_controller
@@ -1705,6 +1725,7 @@ number:
     unit_of_measurement: "A"
     entity_category: config
     icon: mdi:current-dc
+
 button:
   # Exit the fault mode                                           Uint  426   W   1: Exit the fault state
   - platform: template
