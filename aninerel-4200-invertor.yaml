@@ -1,32 +1,81 @@
+# aninerel4200.yaml — самодостаточная версия
+# Все !include attach/... заменены на встроенные секции.
+# В secrets.yaml должны быть ключи: wifi_ssid, wifi_password,
+# api_encryption_key, ota_password.
+
 substitutions:
   name: "aninerel4200"
   friendly_name: "Aninerel4200"
   tx_pin: GPIO21
   rx_pin: GPIO20
   device_ip: 192.168.0.114
-  version: "20.12.2026"
-  reboot_timeout: 0s  
-  flash_write_interval: 10min # Сохраняем globals во flash раз в 5 минут. # Значения между сохранениями живут в RAM. 
-<<: !include attach/common/esphome.yaml
-<<: !include attach/common/esp/esp32_c3_idf.yaml
-<<: !include attach/common/logger/debug_component_error.yaml
-<<: !include attach/common/api.yaml
-<<: !include attach/common/ota.yaml
-<<: !include attach/common/wifi.yaml
-<<: !include attach/common/web/web_server3.yaml
-packages:
-  common: !include attach/packages/standart.yaml
+  version: "30.12.2026"
+  reboot_timeout: 15min # Автоперезагрузка при потере Wi-Fi на 15 минут
+  flash_write_interval: 10min
 
+# --- было: attach/common/esphome.yaml ---
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: false
+
+# --- было: attach/common/esp/esp32_c3_idf.yaml ---
+esp32:
+  variant: ESP32C3
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+preferences:
+  flash_write_interval: ${flash_write_interval}
+
+# --- было: attach/common/logger/debug_component_error.yaml ---
+logger:
+  level: DEBUG
+
+# --- было: attach/common/api.yaml ---
+api:
+  encryption:
+    key: !secret api_encryption_key
+  reboot_timeout: ${reboot_timeout}
+
+# --- было: attach/common/ota.yaml ---
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# --- было: attach/common/wifi.yaml ---
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  manual_ip:
+    static_ip: ${device_ip}
+    gateway: 192.168.0.1
+    subnet: 255.255.255.0
+  ap:
+    ssid: "${name} Fallback"
+    password: "12345678"
+  fast_connect: true
+
+captive_portal:
+
+# --- было: attach/common/web/web_server3.yaml ---
+web_server:
+  port: 80
+
+# --- было: attach/packages/standart.yaml (без time: — он уже задан ниже через sntp) ---
 uart:
   - id: uart_0
     baud_rate: 9600
     tx_pin: ${tx_pin}
     rx_pin: ${rx_pin}
+
 modbus:
   - id: modbus0
     uart_id: uart_0
-    send_wait_time: 200ms
-    turnaround_time: 200ms
+    send_wait_time: 80ms
+    turnaround_time: 80ms
+
 modbus_controller:
   - id: smg0
     address: 0x01
@@ -36,118 +85,154 @@ modbus_controller:
     address: 0x01
     modbus_id: modbus0
     update_interval: 60s
+
+# Единый автономный источник времени (работает даже при отвале HA)
 time:
   - platform: sntp
     id: sntp_time
     timezone: Europe/Moscow
     servers:
-     - 0.ru.pool.ntp.org
-     - ntp0.ntp-servers.net
-     - 2.pool.ntp.org
-  - platform: homeassistant
-    id: homeassistant_time
+      - 0.ru.pool.ntp.org
+      - ntp0.ntp-servers.net
+      - 2.pool.ntp.org
 
-globals: 
-  # Накопленная энергия PV за всё время 
-  - id: pv_energy_total 
-    type: float 
-    restore_value: true 
-    initial_value: "0.0" 
-  # Энергия PV за текущие сутки 
-  - id: pv_energy_today 
-    type: float 
-    restore_value: true 
+globals:
+  - id: pv_energy_total
+    type: float
+    restore_value: true
     initial_value: "0.0"
-    # Энергия из сети за текущие сутки
+  - id: pv_energy_today
+    type: float
+    restore_value: true
+    initial_value: "0.0"
   - id: grid_import_energy_today
     type: float
     restore_value: true
     initial_value: "0.0"
-  # Текущий день для обоих daily-счётчиков. Формат YYYYMMDD.
+  - id: load_energy_today
+    type: float
+    restore_value: true
+    initial_value: "0.0"
   - id: energy_day
     type: int
     restore_value: true
     initial_value: "0"
-# === # ENERGY CALCULATOR # == 
+  - id: last_calc_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+
+# Скрипт автоотключения режима обслуживания (сбрасывает таймер при повторном нажатии)
+script:
+  - id: service_mode_timer
+    mode: restart
+    then:
+      - logger.log: "Service Mode ENABLED for 5 minutes. Critical settings unlocked."
+      - delay: 5min
+      - switch.turn_off: service_mode_unlock
+
+# === ЕДИНЫЙ СИНХРОННЫЙ КАЛЬКУЛЯТОР ЭНЕРГИИ ===
 interval:
-  - interval: 10s
+  - interval: 5s
     then:
       - lambda: |-
-          // ТЕКУЩАЯ ДАТА
-          auto time = id(homeassistant_time).now();
-          if (!time.is_valid()) {
+          uint32_t now_ms = millis();
+          if (id(last_calc_ms) == 0) {
+            id(last_calc_ms) = now_ms;
             return;
           }
-          int today =
-              time.year * 10000 +
-              time.month * 100 +
-              time.day_of_month;
-          // НОВЫЕ СУТКИ Сбрасываем оба daily-счётчика одновременно
-          if (id(energy_day) != today) {
-            id(pv_energy_today) = 0.0f;
-            id(grid_import_energy_today) = 0.0f;
+          float dt_sec = (now_ms - id(last_calc_ms)) / 1000.0f;
+          id(last_calc_ms) = now_ms;
+
+          if (dt_sec <= 0.0f || dt_sec > 120.0f) return;
+          const float dt_hours = dt_sec / 3600.0f;
+
+          auto time = id(sntp_time).now();
+          if (time.is_valid()) {
+            int today = time.year * 10000 + time.month * 100 + time.day_of_month;
+            if (id(energy_day) != 0 && id(energy_day) != today) {
+              id(pv_energy_today) = 0.0f;
+              id(grid_import_energy_today) = 0.0f;
+              id(load_energy_today) = 0.0f;
+            }
             id(energy_day) = today;
           }
-          // PV ENERGY Текущая мощность PV в ваттах
-          float pv_power = id(smg0_pv_average_power).state;
-          // Если Modbus ещё не дал нормальное значение — PV энергию сейчас не считаем
-          if (!isnan(pv_power) &&
-              pv_power >= 0.0f &&
-              pv_power <= 10000.0f) {
-            // Энергия за 10 секунд:
-            // W * seconds / 3600 = Wh
-            // /1000 = kWh
-            float pv_energy_kwh =
-                pv_power * 10.0f / 3600000.0f;
-            id(pv_energy_today) += pv_energy_kwh;
-            id(pv_energy_total) += pv_energy_kwh;
-          }
-          // GRID IMPORT ENERGY
-          // Время между измерениями.
-          const float dt_hours = 10.0f / 3600.0f;
 
-          float grid_power = id(average_mains_power).state;
-          if (!isnan(grid_power) && grid_power > 0.0f) {
-            float grid_energy_kwh =
-                grid_power * dt_hours / 1000.0f;
-            id(grid_import_energy_today) += grid_energy_kwh;
+          // 1. PV ENERGY (ограничение 6500 Вт для отсечения сбоев UART)
+          float pv_power = id(smg0_pv_average_power).state;
+          if (!isnan(pv_power) && pv_power >= 0.0f && pv_power <= 6500.0f) {
+            float pv_kwh = (pv_power * dt_hours) / 1000.0f;
+            id(pv_energy_today) += pv_kwh;
+            id(pv_energy_total) += pv_kwh;
           }
+
+          // 2. GRID IMPORT ENERGY
+          float grid_power = id(average_mains_power).state;
+          if (!isnan(grid_power) && grid_power > 0.0f && grid_power <= 10000.0f) {
+            id(grid_import_energy_today) += (grid_power * dt_hours) / 1000.0f;
+          }
+
+          // 3. TOTAL CONSUMPTION TODAY (синхронно с остальными)
+          float load_power = id(output_active_power).state;
+          if (!isnan(load_power) && load_power >= 0.0f && load_power <= 10000.0f) {
+            id(load_energy_today) += (load_power * dt_hours) / 1000.0f;
+          }
+
 sensor:
-  - platform: template 
-    name: "PV energy today" 
-    id: pv_energy_today_sensor 
-    unit_of_measurement: "kWh" 
-    device_class: energy 
-    state_class: total 
-    icon: mdi:solar-power-variant 
-    accuracy_decimals: 2 
-    lambda: |- 
-      return id(pv_energy_today); 
-    update_interval: 30s 
-  - platform: template 
-    name: "PV energy total" 
-    id: pv_energy_total_sensor 
-    unit_of_measurement: "kWh" 
-    device_class: energy 
-    state_class: total_increasing 
-    icon: mdi:solar-power 
-    accuracy_decimals: 2 
-    lambda: |- 
-      return id(pv_energy_total); 
+  # --- ИЗ ПАКЕТА attach/packages/standart.yaml ---
+  - platform: wifi_signal
+    name: "${friendly_name} RSSI"
+    update_interval: 60s
+    entity_category: diagnostic
+  - platform: uptime
+    name: "${friendly_name} Uptime"
+    entity_category: diagnostic
+  # --- СЧЕТЧИКИ ЭНЕРГИИ ДЛЯ ПАНЕЛИ ЭНЕРГИЯ HA ---
+  - platform: template
+    name: "PV energy today"
+    id: pv_energy_today_sensor
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    icon: mdi:solar-power-variant
+    accuracy_decimals: 2
+    lambda: "return id(pv_energy_today);"
     update_interval: 30s
+
+  - platform: template
+    name: "PV energy total"
+    id: pv_energy_total_sensor
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    icon: mdi:solar-power
+    accuracy_decimals: 2
+    lambda: "return id(pv_energy_total);"
+    update_interval: 30s
+
   - platform: template
     id: grid_import_energy_today_sensor
     name: "Grid import energy today"
     icon: mdi:transmission-tower-import
     unit_of_measurement: "kWh"
     device_class: energy
-    state_class: total
+    state_class: total_increasing
     accuracy_decimals: 3
-    lambda: |-
-      return id(grid_import_energy_today);
+    lambda: "return id(grid_import_energy_today);"
     update_interval: 30s
-  # === # POWER FLOW SENSORS (для карточки EyeBond) # ===
 
+  - platform: template
+    id: load_energy_today_sensor
+    name: "Inverter total consumption today"
+    icon: mdi:home-lightning-bolt
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 2
+    lambda: "return id(load_energy_today);"
+    update_interval: 30s
+
+  # --- POWER FLOW SENSORS (для карточки EyeBond) ---
   - platform: template
     name: "PV to home power"
     id: pv_to_home_power
@@ -157,15 +242,13 @@ sensor:
     accuracy_decimals: 0
     update_interval: 5s
     lambda: |-
-      float pv      = id(smg0_pv_average_power).state;
-      float output  = id(output_active_power).state;
-      float grid    = id(average_mains_power).state;
+      float pv     = id(smg0_pv_average_power).state;
+      float output = id(output_active_power).state;
+      float grid   = id(average_mains_power).state;
       if (isnan(pv) || isnan(output) || isnan(grid)) return {};
-
-      // PV идёт в дом в первую очередь, но не больше, чем дом минус сеть
-      float pv_to_home = fminf(fmaxf(0.0f, pv),
-                               fmaxf(0.0f, output - fmaxf(0.0f, grid)));
-      return pv_to_home;
+      float grid_import = fmaxf(0.0f, grid);
+      float home_from_pv_and_bat = fmaxf(0.0f, output - grid_import);
+      return fminf(fmaxf(0.0f, pv), home_from_pv_and_bat);
 
   - platform: template
     name: "PV to grid power"
@@ -176,27 +259,9 @@ sensor:
     accuracy_decimals: 0
     update_interval: 5s
     lambda: |-
-      // Отрицательный average_mains_power = экспорт в сеть
       float grid = id(average_mains_power).state;
       if (isnan(grid) || grid >= 0.0f) return 0.0f;
       return -grid;
-
-  - platform: template
-    name: "Grid to home power"
-    id: grid_to_home_power
-    unit_of_measurement: "W"
-    device_class: power
-    state_class: measurement
-    accuracy_decimals: 0
-    update_interval: 5s
-    lambda: |-
-      float grid    = id(average_mains_power).state;
-      float output  = id(output_active_power).state;
-      if (isnan(grid) || isnan(output)) return {};
-
-      // Положительный grid_power = импорт из сети
-      if (grid <= 0.0f) return 0.0f;
-      return fminf(grid, fmaxf(0.0f, output));
 
   - platform: template
     name: "Grid to battery power"
@@ -210,21 +275,43 @@ sensor:
       float battery_charge = id(smg0_charging_power).state;
       float pv_charge      = id(smg0_pv_charging_average_power).state;
       if (isnan(battery_charge) || isnan(pv_charge)) return {};
-
-      // Заряд от сети = общий заряд минус заряд от PV
       return fmaxf(0.0f, battery_charge - pv_charge);
-  - platform: total_daily_energy
-    name: "Inverter total consumption today"
-    power_id: output_active_power
-    unit_of_measurement: "kWh"
-    device_class: energy
-    state_class: total
-    accuracy_decimals: 2
-    method: trapezoid
-    filters:
-      - lambda: |-
-          return x < 0.0f ? 0.0f : x;
-      - multiply: 0.001
+
+  - platform: template
+    name: "Grid to home power"
+    id: grid_to_home_power
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      float grid   = id(average_mains_power).state;
+      float output = id(output_active_power).state;
+      float g2b    = id(grid_to_battery_power).state;
+      if (isnan(grid) || isnan(output) || grid <= 0.0f) return 0.0f;
+      float grid_for_home = fmaxf(0.0f, grid - (isnan(g2b) ? 0.0f : g2b));
+      return fminf(grid_for_home, fmaxf(0.0f, output));
+
+  - platform: template
+    name: "Inverter self-consumption"
+    id: inverter_self_consumption
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    icon: mdi:lightning-bolt-circle
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: |-
+      float pv     = id(smg0_pv_average_power).state;
+      float grid   = id(average_mains_power).state;
+      float bat    = id(smg0_battery_average_power).state;
+      float output = id(output_active_power).state;
+      if (isnan(pv) || isnan(grid) || isnan(bat) || isnan(output)) return {};
+      float total_in  = fmaxf(0.0f, pv) + fmaxf(0.0f, grid) + fmaxf(0.0f, -bat);
+      float total_out = fmaxf(0.0f, output) + fmaxf(0.0f, -grid) + fmaxf(0.0f, bat);
+      return fmaxf(0.0f, total_in - total_out);
+
   - platform: template
     name: "Discharging power"
     id: smg0_discharging_power
@@ -232,12 +319,9 @@ sensor:
     device_class: power
     state_class: measurement
     icon: mdi:battery-arrow-down
-    # Gets updated on value of smg0_battery_average_power
     update_interval: never
     lambda: |-
-      if (isnan(id(smg0_battery_average_power).state)) {
-        return {};
-      }
+      if (isnan(id(smg0_battery_average_power).state)) return {};
       auto power = id(smg0_battery_average_power).state;
       return (power < 0.0f) ? -power : 0.0f;
 
@@ -248,16 +332,12 @@ sensor:
     device_class: power
     state_class: measurement
     icon: mdi:battery-charging
-    # Gets updated on value of smg0_battery_average_power
     update_interval: never
     lambda: |-
-      if (isnan(id(smg0_battery_average_power).state)) {
-        return {};
-      }
+      if (isnan(id(smg0_battery_average_power).state)) return {};
       auto power = id(smg0_battery_average_power).state;
       return (power > 0.0f) ? power : 0.0f;
-
-  # Fault code                                                    ULong 100 2 R
+  # --- MODBUS ТЕЛЕМЕТРИЯ ---
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Fault code"
@@ -267,7 +347,6 @@ sensor:
     accuracy_decimals: 0
     icon: mdi:alert-circle
 
-  # Warning code                                                  ULong 108 2 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Warning code"
@@ -277,13 +356,6 @@ sensor:
     accuracy_decimals: 0
     icon: mdi:alert-circle
 
-  # Operation Mode                                                UInt  201 1 R 0: Power On
-  #                                                                             1: Standby
-  #                                                                             2: Mains
-  #                                                                             3: Off-Grid
-  #                                                                             4: Bypass
-  #                                                                             5: Charging
-  #                                                                             6: Fault
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Operation mode id"
@@ -293,7 +365,6 @@ sensor:
     accuracy_decimals: 0
     icon: mdi:information
 
-  # Effective mains voltage                              0.1V     Int   202 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "AC voltage"
@@ -307,7 +378,6 @@ sensor:
     filters:
       - multiply: 0.1
 
-  # Mains Frequency                                      0.01Hz   Int   203 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "AC frequency"
@@ -321,7 +391,6 @@ sensor:
     filters:
       - multiply: 0.01
 
-  # Average mains power                                  1W       Int   204 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Average mains power"
@@ -334,7 +403,6 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
 
-  # Effective inverter voltage                           0.1V     Int   205 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Effective inverter voltage"
@@ -348,7 +416,6 @@ sensor:
     filters:
       - multiply: 0.1
 
-  # Effective inverter current                           0.1A     Int   206 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Effective inverter current"
@@ -362,7 +429,6 @@ sensor:
     filters:
       - multiply: 0.1
 
-  # Inverter frequency                                   0.01Hz   Int   207 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Inverter frequency"
@@ -376,7 +442,6 @@ sensor:
     filters:
       - multiply: 0.01
 
-  # Average inverter power                               1W       Int   208 1 R Positive numbers indicate inverter output, negative numbers indicate inverter input
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Average inverter power"
@@ -388,7 +453,6 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
 
-  # Inverter charging power                              1W       Int   209 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Inverter charging power"
@@ -400,7 +464,6 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
 
-  # Output effective voltage                             0.1V     Int   210 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Output effective voltage"
@@ -414,7 +477,6 @@ sensor:
     filters:
       - multiply: 0.1
 
-  # Output effective Current                             0.1A     Int   211 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Output effective Current"
@@ -428,7 +490,6 @@ sensor:
     filters:
       - multiply: 0.1
 
-  # Output frequency                                     0.01Hz   Int   212 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Output frequency"
@@ -442,7 +503,6 @@ sensor:
     filters:
       - multiply: 0.01
 
-  # Output active power                                  1W       Int   213 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Output active power"
@@ -455,7 +515,6 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
 
-  # Output apparent power                                1VA      Int   214 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Output apparent power"
@@ -467,7 +526,6 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
 
-  # Battery average voltage                              0.1V     Int   215 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Battery average voltage"
@@ -481,7 +539,6 @@ sensor:
     filters:
       - multiply: 0.1
 
-  # Battery average Current                              0.1A     Int   216 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Battery average current"
@@ -495,7 +552,6 @@ sensor:
     filters:
       - multiply: 0.1
 
-  # Battery average power                                1W       Int   217 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Battery average power"
@@ -511,7 +567,6 @@ sensor:
       - component.update: smg0_discharging_power
       - component.update: smg0_charging_power
 
-  # PV average voltage                                   0.1V     Int   219 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "PV average voltage"
@@ -525,7 +580,6 @@ sensor:
     filters:
       - multiply: 0.1
 
-  # PV average current                                   0.1A     Int   220 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "PV average current"
@@ -539,7 +593,6 @@ sensor:
     filters:
       - multiply: 0.1
 
-  # PV average power                                     1W       Int   223 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     id: smg0_pv_average_power
@@ -552,7 +605,6 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
 
-  # PV charging average power                            1W       Int   224 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "PV charging average power"
@@ -565,7 +617,6 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
 
-  # Load percentage                                      1%       Int   225 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Load percentage"
@@ -577,7 +628,6 @@ sensor:
     accuracy_decimals: 0
     icon: mdi:percent
 
-  # DCDC Temperature                                     1°C      Int   226 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "DCDC temperature"
@@ -589,7 +639,6 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
 
-  # Inverter Temperature                                 1°C      Int   227 1 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Inverter temperature"
@@ -601,348 +650,6 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
 
-  # Battery state of charge                              1%       UInt  229 1 R
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Battery state of charge"
-    address: 229
-    register_type: holding
-    value_type: U_WORD
-    unit_of_measurement: "%"
-    device_class: battery
-    state_class: measurement
-    accuracy_decimals: 0
-
-  # Battery average current                              0.1A     Int   232 1 R Positive number means charging, negative number means discharging
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Battery average current2"
-    address: 232
-    register_type: holding
-    value_type: S_WORD
-    unit_of_measurement: "A"
-    device_class: current
-    state_class: measurement
-    accuracy_decimals: 1
-    filters:
-      - multiply: 0.1
-
-  # Inverter charging average current                    0.1A     Int   233 1 R
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Inverter charging average current"
-    address: 233
-    register_type: holding
-    value_type: S_WORD
-    unit_of_measurement: "A"
-    device_class: current
-    state_class: measurement
-    accuracy_decimals: 1
-    filters:
-      - multiply: 0.1
-
-  # PV charging average current                          0.1A     Int   234 1 R
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "PV charging average current"
-    address: 234
-    register_type: holding
-    value_type: S_WORD
-    unit_of_measurement: "A"
-    device_class: current
-    state_class: measurement
-    accuracy_decimals: 1
-    filters:
-      - multiply: 0.1
-
-  # # Output voltage                                        0.1V    Uint  320 1 R/W
-  # - platform: modbus_controller
-  #   modbus_controller_id: smg0
-  #   name: "${name} output voltage"
-  #   address: 320
-  #   register_type: holding
-  #   value_type: U_WORD
-  #   unit_of_measurement: "V"
-  #   device_class: voltage
-  #   # state_class: measurement
-  #   accuracy_decimals: 1
-  #   filters:
-  #     - multiply: 0.1
-
-  # # Output frequency setting                              0.01Hz  Uint  321 1 R/W
-  # - platform: modbus_controller
-  #   modbus_controller_id: smg0
-  #   name: "${name} output frequency setting"
-  #   address: 321
-  #   register_type: holding
-  #   value_type: U_WORD
-  #   unit_of_measurement: "Hz"
-  #   device_class: frequency
-  #   # state_class: measurement
-  #   accuracy_decimals: 2
-  #   filters:
-  #     - multiply: 0.01
-
-  # # Battery overvoltage protection point                  0.1V    Uint  323 1 R/W
-  # - platform: modbus_controller
-  #   modbus_controller_id: smg0
-  #   name: "${name} battery overvoltage protection point"
-  #   address: 323
-  #   register_type: holding
-  #   value_type: U_WORD
-  #   unit_of_measurement: "V"
-  #   device_class: voltage
-  #   # state_class: measurement
-  #   accuracy_decimals: 1
-  #   filters:
-  #     - multiply: 0.1
-
-  # # Max charging voltage                                  0.1V    Uint  324 1 R/W
-  # - platform: modbus_controller
-  #   modbus_controller_id: smg0
-  #   name: "${name} max charging voltage"
-  #   address: 324
-  #   register_type: holding
-  #   value_type: U_WORD
-  #   unit_of_measurement: "V"
-  #   device_class: voltage
-  #   # state_class: measurement
-  #   accuracy_decimals: 1
-  #   filters:
-  #     - multiply: 0.1
-
-  # # Floating charging voltage                             0.1V    Uint  325 1 R/W
-  # - platform: modbus_controller
-  #   modbus_controller_id: smg0
-  #   name: "${name} floating charging voltage"
-  #   address: 325
-  #   register_type: holding
-  #   value_type: U_WORD
-  #   unit_of_measurement: "V"
-  #   device_class: voltage
-  #   # state_class: measurement
-  #   accuracy_decimals: 1
-  #   filters:
-  #     - multiply: 0.1
-
-  # # Battery discharge recovery point in mains mode        0.1V    Uint  326 1 R/W
-  # - platform: modbus_controller
-  #   modbus_controller_id: smg0
-  #   name: "${name} battery discharge recovery point in mains mode"
-  #   address: 326
-  #   register_type: holding
-  #   value_type: U_WORD
-  #   unit_of_measurement: "V"
-  #   device_class: voltage
-  #   # state_class: measurement
-  #   accuracy_decimals: 1
-  #   filters:
-  #     - multiply: 0.1
-
-  # # Battery low voltage protection point in mains mode    0.1V    Uint  327 1 R/W
-  # - platform: modbus_controller
-  #   modbus_controller_id: smg0
-  #   name: "${name} battery low voltage protection point in mains mode"
-  #   address: 327
-  #   register_type: holding
-  #   value_type: U_WORD
-  #   unit_of_measurement: "V"
-  #   device_class: voltage
-  #   # state_class: measurement
-  #   accuracy_decimals: 1
-  #   filters:
-  #     - multiply: 0.1
-
-  # # Battery low voltage protection point in off-grid mode 0.1V    Uint  329 1 R/W
-  # - platform: modbus_controller
-  #   modbus_controller_id: smg0
-  #   name: "${name} battery low voltage protection point in off-grid mode"
-  #   address: 329
-  #   register_type: holding
-  #   value_type: U_WORD
-  #   unit_of_measurement: "V"
-  #   device_class: voltage
-  #   # state_class: measurement
-  #   accuracy_decimals: 1
-  #   filters:
-  #     - multiply: 0.1
-
-  # # Maximum charging current                              0.1A    Uint  332 1 R/W
-  # - platform: modbus_controller
-  #   modbus_controller_id: smg0
-  #   name: "${name} maximum charging current"
-  #   address: 332
-  #   register_type: holding
-  #   value_type: U_WORD
-  #   unit_of_measurement: "A"
-  #   device_class: current
-  #   # state_class: measurement
-  #   accuracy_decimals: 1
-  #   filters:
-  #     - multiply: 0.1
-
-  # # Maximum mains charging current                        0.1A    Uint  333 1 R/W
-  # - platform: modbus_controller
-  #   modbus_controller_id: smg0
-  #   name: "${name} maximum mains charging current"
-  #   address: 333
-  #   register_type: holding
-  #   value_type: U_WORD
-  #   unit_of_measurement: "A"
-  #   device_class: current
-  #   # state_class: measurement
-  #   accuracy_decimals: 1
-  #   filters:
-  #     - multiply: 0.1
-
-  # # Eq Charging voltage                                   0.1V    Uint  334 1 R/W
-  # - platform: modbus_controller
-  #   modbus_controller_id: smg0
-  #   name: "${name} Eq Charging voltage"
-  #   address: 334
-  #   register_type: holding
-  #   value_type: U_WORD
-  #   unit_of_measurement: "V"
-  #   device_class: voltage
-  #   # state_class: measurement
-  #   accuracy_decimals: 1
-  #   filters:
-  #     - multiply: 0.1
-
-  # Rated power                                           W       Uint  643 1 R
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Rated power"
-    address: 643
-    register_type: holding
-    value_type: U_WORD
-    unit_of_measurement: "W"
-    device_class: power
-    # state_class: measurement
-    accuracy_decimals: 0
-
-  # === РАЗДЕЛЬНЫЕ ИЗМЕРЕНИЯ OP1 / OP2 (профиль ANJ-4200W dual-output) ===
-  # Подтверждено для Anenji ANJ-4200W-24V-W (0x7804, dual output).
-  # Если ваша прошивка не поддерживает — значения будут NaN/0.
-  # Output 1 current                                     0.1A     UInt  235 1 R
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Output 1 current"
-    address: 235
-    register_type: holding
-    value_type: U_WORD
-    unit_of_measurement: "A"
-    device_class: current
-    state_class: measurement
-    accuracy_decimals: 1
-    filters:
-      - multiply: 0.1
-
-  # Output 2 current                                     0.1A     UInt  236 1 R
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Output 2 current"
-    address: 236
-    register_type: holding
-    value_type: U_WORD
-    unit_of_measurement: "A"
-    device_class: current
-    state_class: measurement
-    accuracy_decimals: 1
-    filters:
-      - multiply: 0.1
-
-  # Output 1 active power                               1W       Int   237 1 R  (-1 = unavailable)
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Output 1 power"
-    address: 237
-    register_type: holding
-    value_type: S_WORD
-    unit_of_measurement: "W"
-    device_class: power
-    state_class: measurement
-    accuracy_decimals: 0
-    filters:
-      - lambda: 'return (x == -1) ? NAN : x;'
-
-  # Output 1 apparent power                             1VA      UInt  238 1 R
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Output 1 apparent power"
-    address: 238
-    register_type: holding
-    value_type: U_WORD
-    unit_of_measurement: "VA"
-    device_class: apparent_power
-    state_class: measurement
-    accuracy_decimals: 0
-
-  # Output 2 active power                               1W       Int   239 1 R  (-1 = unavailable)
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Output 2 power"
-    address: 239
-    register_type: holding
-    value_type: S_WORD
-    unit_of_measurement: "W"
-    device_class: power
-    state_class: measurement
-    accuracy_decimals: 0
-    filters:
-      - lambda: 'return (x == -1) ? NAN : x;'
-
-  # Output 2 apparent power                             1VA      UInt  240 1 R
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Output 2 apparent power"
-    address: 240
-    register_type: holding
-    value_type: U_WORD
-    unit_of_measurement: "VA"
-    device_class: apparent_power
-    state_class: measurement
-    accuracy_decimals: 0
-
-  # Output 1 load percent                               1%       UInt  242 1 R
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Output 1 load percent"
-    address: 242
-    register_type: holding
-    value_type: U_WORD
-    unit_of_measurement: "%"
-    state_class: measurement
-    accuracy_decimals: 0
-    icon: mdi:gauge
-
-  # Output 2 load percent                               1%       UInt  243 1 R
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Output 2 load percent"
-    address: 243
-    register_type: holding
-    value_type: U_WORD
-    unit_of_measurement: "%"
-    state_class: measurement
-    accuracy_decimals: 0
-    icon: mdi:gauge
-
-  # Output 2 voltage                                    0.1V     UInt  244 1 R
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Output 2 voltage"
-    address: 244
-    register_type: holding
-    value_type: U_WORD
-    unit_of_measurement: "V"
-    device_class: voltage
-    state_class: measurement
-    accuracy_decimals: 1
-    filters:
-      - multiply: 0.1
-
-  # PV module temperature                               1°C      Int   228 1 R  (-1 = unavailable)
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "PV module temperature"
@@ -957,8 +664,175 @@ sensor:
     filters:
       - lambda: 'return (x == -1) ? NAN : x;'
 
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Battery state of charge"
+    address: 229
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Inverter charging average current"
+    address: 233
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "PV charging average current"
+    address: 234
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Rated power"
+    address: 643
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "W"
+    device_class: power
+    accuracy_decimals: 0
+
+  # Спорный регистр 344 переведен в режим ТОЛЬКО ЧТЕНИЕ для безопасности
+  - platform: modbus_controller
+    modbus_controller_id: smg_settings
+    name: "Register 344 (Export limit / SOC raw)"
+    address: 344
+    register_type: holding
+    value_type: U_WORD
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    icon: mdi:eye
+
+  # === РАЗДЕЛЬНЫЕ ИЗМЕРЕНИЯ OP1 / OP2 ===
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 1 current"
+    address: 235
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 2 current"
+    address: 236
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 1 power"
+    address: 237
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - lambda: 'return (x == -1) ? NAN : x;'
+
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 1 apparent power"
+    address: 238
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "VA"
+    device_class: apparent_power
+    state_class: measurement
+    accuracy_decimals: 0
+
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 2 power"
+    address: 239
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - lambda: 'return (x == -1) ? NAN : x;'
+
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 2 apparent power"
+    address: 240
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "VA"
+    device_class: apparent_power
+    state_class: measurement
+    accuracy_decimals: 0
+
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 1 load percent"
+    address: 242
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:gauge
+
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 2 load percent"
+    address: 243
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:gauge
+
+  - platform: modbus_controller
+    modbus_controller_id: smg0
+    name: "Output 2 voltage"
+    address: 244
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+
 select:
-  # Output Mode                                                   Uint  300 1 R/W 0: Single, 1: Parallel, 2: 3 Phase-P1, 3: 3 Phase-P2, 4: 3 Phase-P3
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Output mode"
@@ -974,7 +848,6 @@ select:
       "Phase P2": 3
       "Phase P3": 4
 
-  # Output priority                                               Uint  301 1 R/W 0: Utility-PV-Battery, 1: PV-Utility-Battery, 2: PV-Battery-Utility
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Output priority"
@@ -989,7 +862,6 @@ select:
       "PV-Battery-Utility (SBU)": 2
       "PV-Utility-Battery (SUB)": 3
 
-  # Input voltage range                                           Uint  302 1 R/W 0: Wide range, 1: Narrow range
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Input voltage range"
@@ -1002,7 +874,6 @@ select:
       "Wide range": 0
       "Narrow range": 1
 
-  # Buzzer mode                                                   Uint  303 1 R/W 0: Mute in all situations, 1: Sound when the input source is changed or there is a specific warning or fault, 2: Sound when there is aspecific warning or fault, 3: Sound when fault occurs
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Buzzer mode"
@@ -1017,7 +888,6 @@ select:
       "Beep on warnings and faults": 2
       "Beep on faults": 3
 
-  # LCD backlight                                                 Uint  305 1 R/W 0: Timed off, 1: Always on
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "LCD backlight"
@@ -1030,7 +900,6 @@ select:
       "Timed off": 0
       "Always on": 1
 
-  # Battery charging priority                                     Uint  331 1 R/W 0: Utility priority, 1: PV priority, 2: PV is at the same level as the Utility, 3: Only PV charging is allowed
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Battery charging priority"
@@ -1045,7 +914,6 @@ select:
       "PV is at the same level as the Utility": 2
       "Only PV charging is allowed": 3
 
-  # Turn on mode                                                  Uint  406 1 R/W 0: Can be turn-on locally or remotely, 1: Only local turn-on, 2: Only remote turn-on
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Turn on mode"
@@ -1076,7 +944,7 @@ select:
       "Li3": 5
       "Li4": 6
       "Lib": 8
-  # Automatic mains output (338) — 0: Manual Boot Required, 1: Auto Output
+
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Automatic mains output"
@@ -1088,8 +956,22 @@ select:
     optionsmap:
       "Manual Boot Required": 0
       "Auto Output": 1
+
 switch:
-  # LCD automatically returns to the homepage                     Uint  306 1 R/W 0: Do not return automatically, 1: Automatically return after 1 minute
+  # --- ЗАЩИТНЫЙ ПЕРЕКЛЮЧАТЕЛЬ РЕЖИМА НАСТРОЙКИ ---
+  - platform: template
+    name: "Service Mode (Unlock Settings)"
+    id: service_mode_unlock
+    icon: mdi:lock-open-variant
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - script.execute: service_mode_timer
+    on_turn_off:
+      - script.stop: service_mode_timer
+      - logger.log: "Service Mode DISABLED. Critical settings locked."
+
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "LCD automatically returns to the homepage"
@@ -1099,7 +981,6 @@ switch:
     bitmask: 1
     icon: mdi:toggle-switch
 
-  # Energy-saving mode                                            Uint  307 1 R/W 0: Energy-saving mode is off, 1: Energy-saving mode is on
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Energy-saving mode"
@@ -1109,7 +990,6 @@ switch:
     bitmask: 1
     icon: mdi:toggle-switch
 
-  # Overload automatic restart                                    Uint  308 1 R/W 0: Overload failure will not restart, 1: Automatic restart after overload failure
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Overload automatic restart"
@@ -1119,7 +999,6 @@ switch:
     bitmask: 1
     icon: mdi:toggle-switch
 
-  # Over temperature automatic restart                            Uint  309 1 R/W 0: Over temperature failure will not restart, 1: Automatic restart after over-temperature fault
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Over temperature automatic restart"
@@ -1129,7 +1008,6 @@ switch:
     bitmask: 1
     icon: mdi:toggle-switch
 
-  # Overload transfer to bypass enabled                           Uint  310 1 R/W 0: Disable, 1: Enable
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Overload transfer to bypass enabled"
@@ -1139,7 +1017,6 @@ switch:
     bitmask: 1
     icon: mdi:toggle-switch
 
-  # Battery Eq mode is enabled                                    Uint  313 1 R/W 0: Disable, 1: Enable
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Battery Eq mode is enabled"
@@ -1149,7 +1026,6 @@ switch:
     bitmask: 1
     icon: mdi:toggle-switch
 
-  # Remote switch                                                 Uint  420 1 R/W 0: Remote shutdown, 1: Remote turn-on
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Remote switch"
@@ -1159,7 +1035,6 @@ switch:
     bitmask: 1
     icon: mdi:toggle-switch
 
-  #  Регистр 354 — OP2 permission (Enable/Disable).
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "OP2 output enabled"
@@ -1168,7 +1043,7 @@ switch:
     register_type: holding
     bitmask: 1
     icon: mdi:toggle-switch
-  # Lithium auto activation (339) — 0: Disabled, 1: Enabled
+
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Lithium auto activation"
@@ -1177,8 +1052,8 @@ switch:
     register_type: holding
     bitmask: 1
     icon: mdi:battery-sync
+
 text_sensor:
-  # Fault code                                                    ULong 100 2 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Fault"
@@ -1190,36 +1065,35 @@ text_sensor:
     lambda: |-
       static const uint8_t FAULTS_SIZE = 27;
       static const char *const FAULTS[FAULTS_SIZE] = {
-          "Over temperature of inverter module",                     // 0000 0000 0000 0000 0000 0000 0000 0001 (1)
-          "Over temperature of DCDC module",                         // 0000 0000 0000 0000 0000 0000 0000 0010 (2)
-          "Battery over voltage",                                    // 0000 0000 0000 0000 0000 0000 0000 0100 (3)
-          "PV module over temperature",                              // 0000 0000 0000 0000 0000 0000 0000 1000 (4)
-          "Output short circuit",                                    // 0000 0000 0000 0000 0000 0000 0001 0000 (5)
-          "Inverter over voltage",                                   // 0000 0000 0000 0000 0000 0000 0010 0000 (6)
-          "Output over load",                                        // 0000 0000 0000 0000 0000 0000 0100 0000 (7)
-          "Bus over voltage",                                        // 0000 0000 0000 0000 0000 0000 1000 0000 (8)
-          "Bus soft start timed out",                                // 0000 0000 0000 0000 0000 0001 0000 0000 (9)
-          "PV over current",                                         // 0000 0000 0000 0000 0000 0010 0000 0000 (10)
-          "PV over voltage",                                         // 0000 0000 0000 0000 0000 0100 0000 0000 (11)
-          "Battery over current",                                    // 0000 0000 0000 0000 0000 1000 0000 0000 (12)
-          "Inverter over current",                                   // 0000 0000 0000 0000 0001 0000 0000 0000 (13)
-          "Bus low voltage",                                         // 0000 0000 0000 0000 0010 0000 0000 0000 (14)
-          "Reserve (Bit 15)",                                        // 0000 0000 0000 0000 0100 0000 0000 0000 (15)
-          "Inverter DC component is too high",                       // 0000 0000 0000 0000 1000 0000 0000 0000 (16)
-          "Reserve (Bit 17)",                                        // 0000 0000 0000 0001 0000 0000 0000 0000 (17)
-          "The zero bias of output current is too large",            // 0000 0000 0000 0010 0000 0000 0000 0000 (18)
-          "The zero bias of inverter current is too large",          // 0000 0000 0000 0100 0000 0000 0000 0000 (19)
-          "The zero bias of battery current is too large",           // 0000 0000 0000 1000 0000 0000 0000 0000 (20)
-          "The zero bias of PV current is too large",                // 0000 0000 0001 0000 0000 0000 0000 0000 (21)
-          "Inverter low voltage",                                    // 0000 0000 0010 0000 0000 0000 0000 0000 (22)
-          "Inverter negative power protection",                      // 0000 0000 0100 0000 0000 0000 0000 0000 (23)
-          "The host in the parallel system is lost",                 // 0000 0000 1000 0000 0000 0000 0000 0000 (24)
-          "Synchronization signal abnormal in the parallel system",  // 0000 0001 0000 0000 0000 0000 0000 0000 (25)
-          "The battery type is incompatible",                        // 0000 0010 0000 0000 0000 0000 0000 0000 (26)
-          "Parallel versions are incompatible",                      // 0000 0100 0000 0000 0000 0000 0000 0000 (27)
+          "Over temperature of inverter module",
+          "Over temperature of DCDC module",
+          "Battery over voltage",
+          "PV module over temperature",
+          "Output short circuit",
+          "Inverter over voltage",
+          "Output over load",
+          "Bus over voltage",
+          "Bus soft start timed out",
+          "PV over current",
+          "PV over voltage",
+          "Battery over current",
+          "Inverter over current",
+          "Bus low voltage",
+          "Reserve (Bit 15)",
+          "Inverter DC component is too high",
+          "Reserve (Bit 17)",
+          "The zero bias of output current is too large",
+          "The zero bias of inverter current is too large",
+          "The zero bias of battery current is too large",
+          "The zero bias of PV current is too large",
+          "Inverter low voltage",
+          "Inverter negative power protection",
+          "The host in the parallel system is lost",
+          "Synchronization signal abnormal in the parallel system",
+          "The battery type is incompatible",
+          "Parallel versions are incompatible",
       };
       std::string values = "";
-
       uint32_t mask = modbus::helpers::dword_from_hex_str(x, 0);
       if (mask) {
         for (int i = 0; i < FAULTS_SIZE; i++) {
@@ -1228,13 +1102,10 @@ text_sensor:
             values.append(";");
           }
         }
-        if (!values.empty()) {
-          values.pop_back();
-        }
+        if (!values.empty()) values.pop_back();
       }
       return values;
 
-  # Warning code                                                  ULong 108 2 R
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Warning"
@@ -1246,28 +1117,27 @@ text_sensor:
     lambda: |-
       static const uint8_t WARNINGS_SIZE = 19;
       static const char *const WARNINGS[WARNINGS_SIZE] = {
-          "Reserve (Bit 0)",                                             // 0000 0000 0000 0000 0000 0000 0000 0001 (1)
-          "Mains waveform abnormal",                                     // 0000 0000 0000 0000 0000 0000 0000 0010 (2)
-          "Reserve (Bit 2)",                                             // 0000 0000 0000 0000 0000 0000 0000 0100 (3)
-          "Mains low voltage",                                           // 0000 0000 0000 0000 0000 0000 0000 1000 (4)
-          "Mains over frequency",                                        // 0000 0000 0000 0000 0000 0000 0001 0000 (5)
-          "Mains low frequency",                                         // 0000 0000 0000 0000 0000 0000 0010 0000 (6)
-          "PV low voltage",                                              // 0000 0000 0000 0000 0000 0000 0100 0000 (7)
-          "Over temperature",                                            // 0000 0000 0000 0000 0000 0000 1000 0000 (8)
-          "Battery low voltage",                                         // 0000 0000 0000 0000 0000 0001 0000 0000 (9)
-          "Battery is not connected",                                    // 0000 0000 0000 0000 0000 0010 0000 0000 (10)
-          "Overload",                                                    // 0000 0000 0000 0000 0000 0100 0000 0000 (11)
-          "Battery Eq charging",                                         // 0000 0000 0000 0000 0000 1000 0000 0000 (12)
-          "Battery undervoltage",                                        // 0000 0000 0000 0000 0001 0000 0000 0000 (13)
-          "Output power derating",                                       // 0000 0000 0000 0000 0010 0000 0000 0000 (14)
-          "Fan blocked",                                                 // 0000 0000 0000 0000 0100 0000 0000 0000 (15)
-          "PV energy is too low to be use",                              // 0000 0000 0000 0000 1000 0000 0000 0000 (16)
-          "Parallel communication interrupted",                          // 0000 0000 0000 0001 0000 0000 0000 0000 (17)
-          "Output mode of Single and Parallel systems inconsistent",     // 0000 0000 0000 0010 0000 0000 0000 0000 (18)
-          "Battery voltage difference of parallel system is too large",  // 0000 0000 0000 0100 0000 0000 0000 0000 (19)
+          "Reserve (Bit 0)",
+          "Mains waveform abnormal",
+          "Reserve (Bit 2)",
+          "Mains low voltage",
+          "Mains over frequency",
+          "Mains low frequency",
+          "PV low voltage",
+          "Over temperature",
+          "Battery low voltage",
+          "Battery is not connected",
+          "Overload",
+          "Battery Eq charging",
+          "Battery undervoltage",
+          "Output power derating",
+          "Fan blocked",
+          "PV energy is too low to be use",
+          "Parallel communication interrupted",
+          "Output mode of Single and Parallel systems inconsistent",
+          "Battery voltage difference of parallel system is too large",
       };
       std::string values = "";
-
       uint32_t mask = modbus::helpers::dword_from_hex_str(x, 0);
       if (mask) {
         for (int i = 0; i < WARNINGS_SIZE; i++) {
@@ -1276,13 +1146,10 @@ text_sensor:
             values.append(";");
           }
         }
-        if (!values.empty()) {
-          values.pop_back();
-        }
+        if (!values.empty()) values.pop_back();
       }
       return values;
 
-  # Operation Mode                                                UInt  201 1 R 0: Power On, 1: Standby, 2: Mains, 3: Off-Grid, 4: Bypass, 5: Charging, 6: Fault
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Operation mode"
@@ -1304,9 +1171,7 @@ text_sensor:
       return std::string("Unknown");
 
 number:
-  # ============================================================
-  # НАСТРОЙКИ ИНТЕРВАЛОВ MODBUS
-  # ============================================================
+  # --- ИНТЕРВАЛЫ ОПРОСА ---
   - platform: template
     name: "Telemetry Interval"
     id: telemetry_poll_interval
@@ -1320,7 +1185,6 @@ number:
     restore_value: true
     optimistic: true
     entity_category: config
-
     set_action:
       - lambda: |-
           id(smg0).set_update_interval((uint32_t)(x * 1000));
@@ -1338,10 +1202,10 @@ number:
     restore_value: true
     optimistic: true
     entity_category: config
-
     set_action:
       - lambda: |-
           id(smg_settings).set_update_interval((uint32_t)(x * 1000));
+
   - platform: template
     name: "PV total energy correction"
     id: pv_energy_total_correction
@@ -1354,7 +1218,8 @@ number:
     restore_value: false
     initial_value: 0.0
     entity_category: config
-  # Output voltage                                                0.1V    Uint  320 1 R/W
+
+  # --- КРИТИЧЕСКИЕ НАСТРОЙКИ (ЗАБЛОКИРОВАНЫ БЕЗ SERVICE MODE, ЛИМИТЫ ПОД 24В LiFePO4) ---
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Output voltage"
@@ -1362,17 +1227,20 @@ number:
     address: 320
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
-    # max_value: 100.0
+    min_value: 200.0
+    max_value: 240.0
     step: 0.1
     unit_of_measurement: "V"
     entity_category: config
     icon: mdi:cog
     lambda: "return x * 0.1f;"
     write_lambda: |-
+      if (!id(service_mode_unlock).state) {
+        ESP_LOGW("modbus_lock", "Blocked Output voltage: Service Mode is OFF");
+        return NAN;
+      }
       return x * 10.0f;
 
-  # Output frequency setting                                      0.01Hz  Uint  321 1 R/W
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Output frequency setting"
@@ -1380,17 +1248,20 @@ number:
     address: 321
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
-    # max_value: 100.0
+    min_value: 50.0
+    max_value: 60.0
     step: 0.01
     unit_of_measurement: "Hz"
     entity_category: config
     icon: mdi:cog
     lambda: "return x * 0.01f;"
     write_lambda: |-
+      if (!id(service_mode_unlock).state) {
+        ESP_LOGW("modbus_lock", "Blocked Output frequency: Service Mode is OFF");
+        return NAN;
+      }
       return x * 100.0f;
 
-  # Battery overvoltage protection point                          0.1V    Uint  323 1 R/W
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Battery overvoltage protection point"
@@ -1398,17 +1269,20 @@ number:
     address: 323
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
-    # max_value: 100.0
+    min_value: 28.0
+    max_value: 32.0
     step: 0.1
     unit_of_measurement: "V"
     entity_category: config
     icon: mdi:battery-high
     lambda: "return x * 0.1f;"
     write_lambda: |-
+      if (!id(service_mode_unlock).state) {
+        ESP_LOGW("modbus_lock", "Blocked Overvoltage protection: Service Mode is OFF");
+        return NAN;
+      }
       return x * 10.0f;
 
-  # Max charging voltage                                          0.1V    Uint  324 1 R/W
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Max charging voltage"
@@ -1416,17 +1290,20 @@ number:
     address: 324
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
-    max_value: 100.0
+    min_value: 26.5
+    max_value: 29.6
     step: 0.1
     unit_of_measurement: "V"
     entity_category: config
     icon: mdi:battery-high
     lambda: "return x * 0.1f;"
     write_lambda: |-
+      if (!id(service_mode_unlock).state) {
+        ESP_LOGW("modbus_lock", "Blocked Max charging voltage: Service Mode is OFF");
+        return NAN;
+      }
       return x * 10.0f;
 
-  # Floating charging voltage                                     0.1V    Uint  325 1 R/W
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Floating charging voltage"
@@ -1434,17 +1311,20 @@ number:
     address: 325
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
-    # max_value: 100.0
+    min_value: 26.0
+    max_value: 28.0
     step: 0.1
     unit_of_measurement: "V"
     entity_category: config
     icon: mdi:battery
     lambda: "return x * 0.1f;"
     write_lambda: |-
+      if (!id(service_mode_unlock).state) {
+        ESP_LOGW("modbus_lock", "Blocked Floating voltage: Service Mode is OFF");
+        return NAN;
+      }
       return x * 10.0f;
 
-  # Battery discharge recovery point in mains mode                0.1V    Uint  326 1 R/W
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Battery discharge recovery point in mains mode"
@@ -1452,17 +1332,20 @@ number:
     address: 326
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
-    # max_value: 100.0
+    min_value: 23.0
+    max_value: 27.6
     step: 0.1
     unit_of_measurement: "V"
     entity_category: config
     icon: mdi:battery-low
     lambda: "return x * 0.1f;"
     write_lambda: |-
+      if (!id(service_mode_unlock).state) {
+        ESP_LOGW("modbus_lock", "Blocked Recovery point: Service Mode is OFF");
+        return NAN;
+      }
       return x * 10.0f;
 
-  # Battery low voltage protection point in mains mode            0.1V    Uint  327 1 R/W
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Battery low voltage protection point in mains mode"
@@ -1470,17 +1353,20 @@ number:
     address: 327
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
-    # max_value: 100.0
+    min_value: 21.0
+    max_value: 26.5
     step: 0.1
     unit_of_measurement: "V"
     entity_category: config
     icon: mdi:battery-low
     lambda: "return x * 0.1f;"
     write_lambda: |-
+      if (!id(service_mode_unlock).state) {
+        ESP_LOGW("modbus_lock", "Blocked Low voltage mains: Service Mode is OFF");
+        return NAN;
+      }
       return x * 10.0f;
 
-  # Battery low voltage protection point in off-grid mode          0.1V           Uint  329 1 R/W
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Battery low voltage protection point in off-grid mode"
@@ -1488,17 +1374,42 @@ number:
     address: 329
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
-    # max_value: 100.0
+    min_value: 20.0
+    max_value: 25.5
     step: 0.1
     unit_of_measurement: "V"
     entity_category: config
     icon: mdi:battery-low
     lambda: "return x * 0.1f;"
     write_lambda: |-
+      if (!id(service_mode_unlock).state) {
+        ESP_LOGW("modbus_lock", "Blocked Low voltage off-grid: Service Mode is OFF");
+        return NAN;
+      }
       return x * 10.0f;
 
-  # Maximum charging current                                      0.1A    Uint  332 1 R/W
+  - platform: modbus_controller
+    modbus_controller_id: smg_settings
+    name: "Eq Charging voltage"
+    use_write_multiple: true
+    address: 334
+    register_type: holding
+    value_type: U_WORD
+    min_value: 26.5
+    max_value: 29.6
+    step: 0.1
+    unit_of_measurement: "V"
+    entity_category: config
+    icon: mdi:battery
+    lambda: "return x * 0.1f;"
+    write_lambda: |-
+      if (!id(service_mode_unlock).state) {
+        ESP_LOGW("modbus_lock", "Blocked Eq voltage: Service Mode is OFF");
+        return NAN;
+      }
+      return x * 10.0f;
+
+  # --- ОПЕРАТИВНЫЕ НАСТРОЙКИ (ДОСТУПНЫ ВСЕГДА) ---
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Maximum charging current"
@@ -1506,17 +1417,15 @@ number:
     address: 332
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
+    min_value: 1.0
     max_value: 100.0
-    step: 0.1
+    step: 1.0
     unit_of_measurement: "A"
     entity_category: config
     icon: mdi:battery-charging
     lambda: "return x * 0.1f;"
-    write_lambda: |-
-      return x * 10.0f;
+    write_lambda: "return x * 10.0f;"
 
-  # Maximum mains charging current                                0.1A    Uint  333 1 R/W
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Maximum mains charging current"
@@ -1525,34 +1434,14 @@ number:
     register_type: holding
     value_type: U_WORD
     min_value: 0.0
-    max_value: 100.0
-    step: 0.1
+    max_value: 80.0
+    step: 1.0
     unit_of_measurement: "A"
     entity_category: config
     icon: mdi:battery-charging
     lambda: "return x * 0.1f;"
-    write_lambda: |-
-      return x * 10.0f;
+    write_lambda: "return x * 10.0f;"
 
-  # Eq Charging voltage                                           0.1V    Uint  334 1 R/W
-  - platform: modbus_controller
-    modbus_controller_id: smg_settings
-    name: "Eq Charging voltage"
-    use_write_multiple: true
-    address: 334
-    register_type: holding
-    value_type: U_WORD
-    min_value: 0.0
-    max_value: 100.0
-    step: 0.1
-    unit_of_measurement: "V"
-    entity_category: config
-    icon: mdi:battery
-    lambda: "return x * 0.1f;"
-    write_lambda: |-
-      return x * 10.0f;
-
-  # Battery equalization time                                     min     Uint  335 1 R/W Range: 0~900
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Battery equalization time"
@@ -1567,7 +1456,6 @@ number:
     entity_category: config
     icon: mdi:timer
 
-  # Equalization Timeout exit                                     min     Uint  336 1 R/W Range: 0~900
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Equalization Timeout exit"
@@ -1582,7 +1470,6 @@ number:
     entity_category: config
     icon: mdi:timer
 
-  # Two equalization charging intervals                           day     Uint  337 1 R/W Range: 1~90
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Two equalization charging intervals"
@@ -1597,7 +1484,6 @@ number:
     entity_category: config
     icon: mdi:timer
 
-  # SOC point back to utility source                           %       Uint  341 1 R/W Value Menu 43 minimum setting value must be more than the value of program 45
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "SOC point back to utility"
@@ -1605,14 +1491,13 @@ number:
     address: 341
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
-    max_value: 100.0
+    min_value: 5.0
+    max_value: 95.0
     step: 1
     unit_of_measurement: "%"
     entity_category: config
     icon: mdi:battery-alert
 
-  # SOC point back to battery                        %       Uint  342 1 R/W Value Menu 44 60%~100% Settable
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "SOC point back to battery"
@@ -1620,13 +1505,13 @@ number:
     address: 342
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
+    min_value: 50.0
     max_value: 100.0
     step: 1
     unit_of_measurement: "%"
     entity_category: config
     icon: mdi:battery-high
-  # Low DC cut-off SOC                 %       Uint  343 1 R/W Value Menu 45 3%~30% the max setting value must be less than the value of program 43.
+
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Low DC cut-off SOC"
@@ -1634,36 +1519,14 @@ number:
     address: 343
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
-    max_value: 100.0
+    min_value: 3.0
+    max_value: 30.0
     step: 1
     unit_of_measurement: "%"
     entity_category: config
     icon: mdi:battery-low
 
-  # Макс. отдача в сеть                             1W     Uint  344 1 R/W Range: 0~6200
-  # ВНИМАНИЕ: Регистр 344 — СПОРНЫЙ (назначение не подтверждено)
-  # В разных профилях и прошивках трактуется по-разному:
-  #   - "Max grid export power" (0–6200 Вт) — как в текущем конфиге и некоторых проектах
-  #   - "battery_low_cutoff_soc" (% SOC) — как в профиле ANJ-4200W (ha-eybond-local)
-  # Кнопками на корпусе НЕ настраивается (нет в меню LCD, программы 01–50).
-  # Проверка: изменить значение в приложении/HA и прочитать регистр 344.
-  # До подтверждения рекомендуется только чтение, без записи.
-  - platform: modbus_controller
-    modbus_controller_id: smg_settings
-    name: "Max grid export power"
-    use_write_multiple: true
-    address: 344
-    register_type: holding
-    value_type: U_WORD
-    min_value: 0.0
-    max_value: 6200.0
-    step: 10.0
-    unit_of_measurement: "W"
-    entity_category: config
-    icon: mdi:transmission-tower-export
-  # === НАСТРОЙКИ OP1 / OP2 (профиль ANJ-4200W dual-output) ===
-  # OP1 off-grid battery low voltage                    0.1V     UInt  352 1 R/W
+  # === НАСТРОЙКИ OP1 / OP2 ===
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "OP1 off-grid battery low voltage"
@@ -1671,17 +1534,20 @@ number:
     address: 352
     register_type: holding
     value_type: U_WORD
-    min_value: 0.0
-    max_value: 100.0
+    min_value: 20.0
+    max_value: 26.5
     step: 0.1
     unit_of_measurement: "V"
     entity_category: config
     icon: mdi:battery-low
     lambda: "return x * 0.1f;"
     write_lambda: |-
+      if (!id(service_mode_unlock).state) {
+        ESP_LOGW("modbus_lock", "Blocked OP1 low voltage: Service Mode is OFF");
+        return NAN;
+      }
       return x * 10.0f;
 
-  # OP2 overload warning percent                        1%       UInt  353 1 R/W
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "OP2 overload warning percent"
@@ -1696,7 +1562,6 @@ number:
     entity_category: config
     icon: mdi:alert
 
-  # Float charge wait time                              1min     UInt  330 1 R/W
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Float charge wait time"
@@ -1711,7 +1576,6 @@ number:
     entity_category: config
     icon: mdi:timer
 
-  # Max discharge current protection                    1A       UInt  351 1 R/W  (0 = OFF)
   - platform: modbus_controller
     modbus_controller_id: smg_settings
     name: "Max discharge current protection"
@@ -1720,14 +1584,23 @@ number:
     register_type: holding
     value_type: U_WORD
     min_value: 0.0
-    max_value: 500.0
+    max_value: 250.0
     step: 1
     unit_of_measurement: "A"
     entity_category: config
     icon: mdi:current-dc
+    write_lambda: |-
+      if (!id(service_mode_unlock).state) {
+        ESP_LOGW("modbus_lock", "Blocked Max discharge protection: Service Mode is OFF");
+        return NAN;
+      }
+      return x;
 
 button:
-  # Exit the fault mode                                           Uint  426   W   1: Exit the fault state
+  # --- ИЗ ПАКЕТА attach/packages/standart.yaml ---
+  - platform: restart
+    name: "${friendly_name} Restart"
+
   - platform: template
     name: "Exit fault state"
     icon: mdi:restore
@@ -1736,6 +1609,7 @@ button:
         - lambda: |-
             auto cmd = esphome::modbus_controller::ModbusCommandItem::create_write_multiple_command(id(smg0), 426, 1, {1});
             id(smg0)->queue_command(cmd);
+
   - platform: template
     name: "Set PV total energy"
     id: pv_energy_total_set_button
@@ -1743,16 +1617,10 @@ button:
     on_press:
       - lambda: |-
           float value = id(pv_energy_total_correction).state;
-
-          // Записываем только реальное положительное значение
-          if (!isnan(value) && value > 0.0f) {
+          if (!isnan(value) && value >= 0.0f) {
             id(pv_energy_total) = value;
-
-            ESP_LOGI("pv_energy",
-                     "PV total energy manually set to %.2f kWh",
-                     value);
+            global_preferences->sync();
+            ESP_LOGI("pv_energy", "PV total energy manually set and saved to %.2f kWh", value);
           } else {
-            ESP_LOGW("pv_energy",
-                     "PV total energy correction ignored: invalid value %.2f",
-                     value);
+            ESP_LOGW("pv_energy", "PV total energy correction ignored: invalid value %.2f", value);
           }
